@@ -34,7 +34,7 @@ from typing import Optional, Union
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
 
-from prompts import SYSTEM_PROMPT, REVIEW_PROMPT_TEMPLATE
+from passport_prompts import SYSTEM_PROMPT, REVIEW_PROMPT_TEMPLATE
 
 logger = logging.getLogger(__name__)
 

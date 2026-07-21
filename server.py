@@ -10,10 +10,14 @@
 部署到宝塔后，通过 宝塔 → 网站 → Python 项目 来管理。
 """
 
+import json
 import os
 import sys
 import tempfile
+import time
+import logging
 from pathlib import Path
+from datetime import datetime
 
 from dotenv import load_dotenv
 
@@ -25,6 +29,162 @@ if env_path.exists():
 from flask import Flask, request, jsonify
 
 from image_reviewer import ImageReviewer
+
+from passport_prompts import SYSTEM_PROMPT, REVIEW_PROMPT_TEMPLATE
+from invoice_prompts import INVOICE_SYSTEM_PROMPT, INVOICE_RECOGNIZE_TEMPLATE
+
+# ========== 日志配置 ==========
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s [%(levelname)s] %(message)s',
+    datefmt='%Y-%m-%d %H:%M:%S'
+)
+logger = logging.getLogger(__name__)
+
+# ========== 多模型配置（参考 translate_excel.py / 阿里百炼优先 → DeepSeek 降级）=====
+QUOTA_EXHAUSTED_KEYWORDS = [
+    "quota", "insufficient", "balance", "token limit", "exceeded",
+    "account", "billing", "credit", "rate limit", "too many requests",
+    "充值", "余额不足", "配额不足", "已用完",
+]
+
+# 运行时缓存：{模型索引: 禁用时间戳}，5分钟后自动恢复
+_disabled_model_indices = {}
+DISABLE_RECOVERY_SECONDS = 300  # 5分钟后自动恢复重试
+
+
+def _is_quota_error(status_code, response_text):
+    """判断响应是否为配额耗尽错误"""
+    if status_code == 402:
+        return True
+    text_lower = (response_text or "").lower()
+    for kw in QUOTA_EXHAUSTED_KEYWORDS:
+        if kw.lower() in text_lower:
+            return True
+    return False
+
+
+def _is_model_disabled(config_idx):
+    """检查模型是否被禁用，超过恢复时间则自动解禁"""
+    if config_idx not in _disabled_model_indices:
+        return False
+    disabled_time = _disabled_model_indices[config_idx]
+    if time.time() - disabled_time > DISABLE_RECOVERY_SECONDS:
+        logger.info(f"模型 #{config_idx} 禁用已超过 {DISABLE_RECOVERY_SECONDS}s，自动恢复")
+        del _disabled_model_indices[config_idx]
+        return False
+    return True
+
+
+def _disable_model(config_idx, reason=""):
+    """禁用模型并记录时间"""
+    _disabled_model_indices[config_idx] = time.time()
+    logger.warning(f"模型 #{config_idx} 被禁用，原因: {reason}，{DISABLE_RECOVERY_SECONDS}s 后自动恢复")
+
+
+def _get_llm_configs():
+    """从环境变量构建模型配置列表，支持灵活配置"""
+    configs = []
+
+    # 1. 阿里百炼（优先）
+    bailian_key = os.getenv("BAILIAN_API_KEY", "")
+    bailian_url = os.getenv("BAILIAN_BASE_URL", "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
+    bailian_model = os.getenv("BAILIAN_MODEL", "deepseek-v4-flash")
+    if bailian_key:
+        configs.append({
+            "provider": "ali_bailian",
+            "api_key": bailian_key,
+            "base_url": bailian_url,
+            "model": bailian_model,
+            "max_retries": 1,
+        })
+
+    # 2. DeepSeek（降级）
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY", "")
+    deepseek_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
+    deepseek_model = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
+    if deepseek_key:
+        configs.append({
+            "provider": "deepseek",
+            "api_key": deepseek_key,
+            "base_url": deepseek_url,
+            "model": deepseek_model,
+            "max_retries": 1,
+        })
+
+    # 3. OpenAI 兼容（备用）
+    openai_key = os.getenv("OPENAI_API_KEY", "")
+    openai_url = os.getenv("OPENAI_BASE_URL", "")
+    openai_model = os.getenv("OPENAI_MODEL", "")
+    if openai_key and openai_url:
+        configs.append({
+            "provider": "openai_compatible",
+            "api_key": openai_key,
+            "base_url": openai_url,
+            "model": openai_model,
+            "max_retries": 1,
+        })
+
+    return configs
+
+
+def _call_llm_for_invoice(prompt, system_prompt):
+    """多模型降级调用，支持自动恢复"""
+    from openai import OpenAI
+
+    llm_configs = _get_llm_configs()
+    if not llm_configs:
+        logger.error("未配置任何 AI 模型，请检查环境变量")
+        return None, None, None
+
+    last_error = None
+    for config_idx, model_cfg in enumerate(llm_configs):
+        # 检查是否被禁用（会自动恢复）
+        if _is_model_disabled(config_idx):
+            continue
+
+        retries = model_cfg.get("max_retries", 3)
+        provider = model_cfg["provider"]
+        model_name = model_cfg["model"]
+        client = OpenAI(api_key=model_cfg["api_key"], base_url=model_cfg["base_url"], timeout=45)
+
+        for attempt in range(retries):
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": prompt},
+                    ],
+                    temperature=0.1,
+                    max_tokens=2048,
+                )
+                result = (response.choices[0].message.content or "").strip()
+                logger.info(f"✅ {provider}/{model_name} 调用成功，返回 {len(result)} 字符")
+                return result, provider, model_name
+
+            except Exception as e:
+                msg = str(e)
+                last_error = msg
+                # 配额耗尽 → 跳至下一个模型
+                if _is_quota_error(0, msg):
+                    logger.warning(f"⚠️ {provider} 配额不足/限流，切换备用模型")
+                    _disable_model(config_idx, "配额不足")
+                    break
+                if "429" in msg or "rate" in msg.lower():
+                    wait = 2 ** attempt
+                    logger.warning(f"⚠️ {provider} 限流，等待 {wait}s 后重试...")
+                    time.sleep(wait)
+                else:
+                    logger.error(f"❌ {provider}/{model_name} API 错误: {msg[:200]}")
+                    time.sleep(1)
+
+        # 所有重试失败 → 标记禁用（5分钟后自动恢复）
+        _disable_model(config_idx, f"重试失败: {last_error[:100] if last_error else 'unknown'}")
+
+    logger.error(f"所有 AI 模型均不可用，最后错误: {last_error}")
+    return None, None, None
+
 
 app = Flask(__name__)
 
@@ -146,6 +306,7 @@ def review_image():
         return jsonify(resp)
 
     except Exception as e:
+        logger.error(f"图片审核异常: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
 
     finally:
@@ -158,8 +319,7 @@ def review_image():
 
 @app.route("/health", methods=["GET"])
 def health():
-    """健康检查"""
-    # 延迟初始化默认审核器
+    """健康检查 — 显示模型可用状态"""
     global default_reviewer
     if default_reviewer is None:
         try:
@@ -171,11 +331,121 @@ def health():
                 "hint": "请检查环境变量是否配置正确",
             })
 
+    # 统计模型可用性
+    llm_configs = _get_llm_configs()
+    model_status = []
+    for idx, cfg in enumerate(llm_configs):
+        disabled = _is_model_disabled(idx)
+        model_status.append({
+            "provider": cfg["provider"],
+            "model": cfg["model"],
+            "available": not disabled,
+            "disabled_since": datetime.fromtimestamp(_disabled_model_indices[idx]).strftime('%H:%M:%S') if idx in _disabled_model_indices else None,
+        })
+
     return jsonify({
         "status": "ok",
         "default_provider": default_reviewer.provider,
         "default_model": default_reviewer.model,
+        "llm_models": model_status,
     })
+
+
+@app.route("/recognize-invoice", methods=["POST"])
+def recognize_invoice():
+    """
+    AI 识别发票信息 — 从任意格式的粘贴文本中提取发票相关字段。
+    支持多模型自动降级：阿里百炼 → DeepSeek（参考 translate_excel.py 逻辑）。
+
+    请求：POST JSON { "text": "粘贴的文本内容..." }
+    返回：{ "order_no": "", "goods_name": "", ... }
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        raw_text = (data.get("text") or "").strip()
+
+        if not raw_text:
+            return jsonify({"error": "请输入要识别的文本"}), 400
+
+        logger.info(f"收到发票识别请求，文本长度: {len(raw_text)}")
+
+        prompt = INVOICE_RECOGNIZE_TEMPLATE.format(raw_text=raw_text)
+        result_text, provider, model_name = _call_llm_for_invoice(prompt, INVOICE_SYSTEM_PROMPT)
+
+        if result_text is None:
+            return jsonify({"error": "所有 AI 模型均不可用，请稍后重试"}), 500
+
+        # 剥离可能的 markdown 包裹
+        if result_text.startswith("```"):
+            lines = result_text.split("\n")
+            result_text = "\n".join(lines[1:]) if len(lines) > 1 else result_text
+            if result_text.endswith("```"):
+                result_text = result_text[:-3].strip()
+
+        # 提取 JSON：从第一个 { 到最后一个 }
+        start = result_text.find("{")
+        end = result_text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            result_text = result_text[start:end + 1]
+
+        # 替换中文标点为英文标点（AI 偶尔混用）
+        result_text = result_text.replace("\u201c", '"').replace("\u201d", '"')  # 中文双引号
+        result_text = result_text.replace("\u2018", "'").replace("\u2019", "'")  # 中文单引号
+
+        try:
+            result = json.loads(result_text)
+        except json.JSONDecodeError:
+            # JSON 解析失败，降级为正则逐字段提取
+            import re
+            result = {}
+            field_patterns = {
+                "order_no": r'"order_no"\s*:\s*"([^"]*)"',
+                "goods_name": r'"goods_name"\s*:\s*"([^"]*)"',
+                "goods_num": r'"goods_num"\s*:\s*(\d+)',
+                "unit_price": r'"unit_price"\s*:\s*"([^"]*)"',
+                "price": r'"price"\s*:\s*"([^"]*)"',
+                "in_company": r'"in_company"\s*:\s*"([^"]*)"',
+                "invoice_no": r'"invoice_no"\s*:\s*"([^"]*)"',
+                "in_address": r'"in_address"\s*:\s*"([^"]*)"',
+                "in_mobile": r'"in_mobile"\s*:\s*"([^"]*)"',
+                "in_bank": r'"in_bank"\s*:\s*"([^"]*)"',
+                "in_account": r'"in_account"\s*:\s*"([^"]*)"',
+                "email": r'"email"\s*:\s*"([^"]*)"',
+                "ship_price": r'"ship_price"\s*:\s*"([^"]*)"',
+                "invoice_type": r'"invoice_type"\s*:\s*(\d+)',
+                "desc": r'"desc"\s*:\s*"([^"]*)"',
+            }
+            for field, pattern in field_patterns.items():
+                m = re.search(pattern, result_text)
+                if m:
+                    val = m.group(1)
+                    if field in ("goods_num", "invoice_type"):
+                        result[field] = int(val)
+                    else:
+                        result[field] = val
+
+        # 补齐缺省字段
+        defaults = {
+            "order_no": "", "goods_name": "", "goods_num": 0,
+            "unit_price": "", "price": "", "in_company": "",
+            "invoice_no": "", "in_address": "", "in_mobile": "",
+            "in_bank": "", "in_account": "", "email": "",
+            "ship_price": "", "invoice_type": 2, "desc": "",
+            "goods_items": [],
+        }
+        for key, default in defaults.items():
+            result.setdefault(key, default)
+
+        result["_provider"] = provider
+        result["_model"] = model_name
+        logger.info(f"发票识别成功，使用 {provider}/{model_name}")
+        return jsonify(result)
+
+    except json.JSONDecodeError:
+        return jsonify({"error": "AI 返回格式异常，请重试"}), 500
+    except Exception as e:
+        logger.error(f"发票识别异常: {e}", exc_info=True)
+        return jsonify({"error": f"识别失败: {str(e)}"}), 500
 
 
 @app.route("/", methods=["GET"])
@@ -232,5 +502,14 @@ if __name__ == "__main__":
     print("  请求时可通过 provider 参数切换:")
     print("    - provider=anthropic → Claude")
     print("    - provider=openai    → Qwen / DeepSeek")
+    print()
+
+    # 打印 LLM 模型配置
+    llm_configs = _get_llm_configs()
+    print(f"  发票识别 LLM 模型配置 ({len(llm_configs)} 个):")
+    for cfg in llm_configs:
+        print(f"    - {cfg['provider']}/{cfg['model']}")
+    if not llm_configs:
+        print("    ⚠️ 未配置任何模型，请检查环境变量")
     print()
     app.run(host="0.0.0.0", port=port, debug=False)
