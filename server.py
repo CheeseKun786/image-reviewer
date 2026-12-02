@@ -30,8 +30,11 @@ from flask import Flask, request, jsonify
 
 from image_reviewer import ImageReviewer
 
-from passport_prompts import SYSTEM_PROMPT, REVIEW_PROMPT_TEMPLATE
+from passport_prompts import SYSTEM_PROMPT as PASSPORT_SYSTEM_PROMPT, REVIEW_PROMPT_TEMPLATE as PASSPORT_REVIEW_PROMPT_TEMPLATE
+from passport_tel_prompts import SYSTEM_PROMPT as PASSPORT_TEL_SYSTEM_PROMPT, REVIEW_PROMPT_TEMPLATE as PASSPORT_TEL_REVIEW_PROMPT_TEMPLATE
+from imei_prompts import SYSTEM_PROMPT as IMEI_SYSTEM_PROMPT, REVIEW_PROMPT_TEMPLATE as IMEI_REVIEW_PROMPT_TEMPLATE
 from invoice_prompts import INVOICE_SYSTEM_PROMPT, INVOICE_RECOGNIZE_TEMPLATE
+from invoice_prompts import INVOICE_IMAGE_SYSTEM_PROMPT, INVOICE_IMAGE_RECOGNIZE_PROMPT
 
 # ========== 日志配置 ==========
 logging.basicConfig(
@@ -83,45 +86,27 @@ def _disable_model(config_idx, reason=""):
 
 
 def _get_llm_configs():
-    """从环境变量构建模型配置列表，支持灵活配置"""
+    """从环境变量构建模型配置列表，阿里百炼多模型自动降级"""
     configs = []
 
-    # 1. 阿里百炼（优先）
     bailian_key = os.getenv("BAILIAN_API_KEY", "")
     bailian_url = os.getenv("BAILIAN_BASE_URL", "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1")
-    bailian_model = os.getenv("BAILIAN_MODEL", "deepseek-v4-flash")
-    if bailian_key:
+    if not bailian_key:
+        return configs
+
+    # 阿里百炼模型列表：按优先级排列，前一个失败自动降级到下一个
+    bailian_models = [
+        os.getenv("BAILIAN_MODEL", "deepseek-v4-flash-0731"),  # 主模型
+        "deepseek-v4.1-flash",
+        "deepseek-v4-pro-0813",
+        "deepseek-v4-pro",
+    ]
+    for model_name in bailian_models:
         configs.append({
             "provider": "ali_bailian",
             "api_key": bailian_key,
             "base_url": bailian_url,
-            "model": bailian_model,
-            "max_retries": 1,
-        })
-
-    # 2. DeepSeek（降级）
-    deepseek_key = os.getenv("DEEPSEEK_API_KEY", "")
-    deepseek_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
-    deepseek_model = os.getenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
-    if deepseek_key:
-        configs.append({
-            "provider": "deepseek",
-            "api_key": deepseek_key,
-            "base_url": deepseek_url,
-            "model": deepseek_model,
-            "max_retries": 1,
-        })
-
-    # 3. OpenAI 兼容（备用）
-    openai_key = os.getenv("OPENAI_API_KEY", "")
-    openai_url = os.getenv("OPENAI_BASE_URL", "")
-    openai_model = os.getenv("OPENAI_MODEL", "")
-    if openai_key and openai_url:
-        configs.append({
-            "provider": "openai_compatible",
-            "api_key": openai_key,
-            "base_url": openai_url,
-            "model": openai_model,
+            "model": model_name,
             "max_retries": 1,
         })
 
@@ -184,6 +169,232 @@ def _call_llm_for_invoice(prompt, system_prompt):
 
     logger.error(f"所有 AI 模型均不可用，最后错误: {last_error}")
     return None, None, None
+
+
+def _call_llm_for_review(image_url, system_prompt, review_prompt, review_name="图片"):
+    """通用图片审核调用（支持护照、IMEI 等）。
+    参考 /recognize-invoice 的降级逻辑，但发送图片 base64 而非纯文本。
+    返回 (result_dict, error_msg) — 成功时 result_dict 有值、error_msg 为 None；失败时反之。
+    """
+    from openai import OpenAI
+    from image_reviewer import _resolve_image_source, _encode_image
+
+    # 1. 下载并编码图片（压缩后发送，降低 token 消耗、缓解 TPM 限流）
+    try:
+        image_path = _resolve_image_source(image_url)
+        b64_data, media_type = _encode_image(
+            str(image_path),
+            max_long_side=1600,
+            jpeg_quality=85,
+            raw_mode=False,
+        )
+    except Exception as e:
+        logger.error(f"{review_name}审核 — 图片下载/编码失败: {e}")
+        return None, f"图片下载或编码失败: {e}"
+
+    llm_configs = _get_llm_configs()
+    if not llm_configs:
+        logger.error("未配置任何 AI 模型，请检查环境变量")
+        return None, "未配置任何 AI 模型，请检查环境变量（BAILIAN_API_KEY 等）"
+
+    # 审核专用模型（可通过环境变量覆盖，默认 qwen3.7-plus）
+    # 兼容旧配置 PASSPORT_MODEL，优先读取 REVIEW_MODEL
+    review_model = os.getenv("REVIEW_MODEL") or os.getenv("PASSPORT_MODEL", "qwen3.7-plus")
+
+    last_error = None
+    for config_idx, model_cfg in enumerate(llm_configs):
+        if _is_model_disabled(config_idx):
+            # 记录被跳过的模型，避免最终 last_error 为 None 掩盖真实原因
+            last_error = f"模型 #{config_idx} ({model_cfg['model']}) 处于禁用恢复期"
+            logger.info(f"跳过已禁用模型 #{config_idx} ({model_cfg['model']})")
+            continue
+
+        retries = model_cfg.get("max_retries", 1)
+        provider = model_cfg["provider"]
+        # 百炼用审核专用模型，其他供应商保持原配置
+        model_name = review_model if provider == "ali_bailian" else model_cfg["model"]
+        client = OpenAI(
+            api_key=model_cfg["api_key"],
+            base_url=model_cfg["base_url"],
+            timeout=360
+        )
+
+        for attempt in range(retries):
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": review_prompt},
+                            {"type": "image_url", "image_url": {
+                                "url": f"data:{media_type};base64,{b64_data}"
+                            }},
+                        ]},
+                    ],
+                    temperature=0.1,
+                    max_tokens=1024,
+                )
+                result_text = (response.choices[0].message.content or "").strip()
+                logger.info(f"✅ {provider}/{model_name} {review_name}审核成功，返回 {len(result_text)} 字符")
+
+                parsed = _parse_review_result(result_text)
+                if parsed:
+                    parsed["_provider"] = provider
+                    parsed["_model"] = model_name
+                    return parsed, None
+
+                # JSON 解析失败，记录日志并尝试下一个模型
+                logger.warning(f"{review_name}审核结果 JSON 解析失败，原始响应: {result_text[:200]}")
+                last_error = f"JSON 解析失败: {result_text[:100]}"
+
+            except Exception as e:
+                msg = str(e)
+                last_error = msg
+                if _is_quota_error(0, msg):
+                    logger.warning(f"⚠️ {provider} 配额不足/限流，切换备用模型")
+                    _disable_model(config_idx, "配额不足")
+                    break
+                if "429" in msg or "rate" in msg.lower():
+                    wait = 2 ** attempt
+                    logger.warning(f"️ {provider} 限流，等待 {wait}s 后重试...")
+                    time.sleep(wait)
+                else:
+                    logger.error(f"❌ {provider}/{model_name} API 错误: {msg[:200]}")
+                    time.sleep(1)
+
+        _disable_model(config_idx, f"重试失败: {last_error[:100] if last_error else 'unknown'}")
+
+    logger.error(f"所有 AI 模型均不可用，最后错误: {last_error}")
+    return None, f"所有 AI 模型均不可用（最后错误: {last_error}）"
+
+
+def _parse_review_result(text):
+    """解析通用审核 JSON 结果，兼容 markdown 包裹、中文标点等"""
+    cleaned = text.strip()
+    # 剥离 markdown 代码块包裹
+    if cleaned.startswith("```"):
+        lines = cleaned.split("\n")
+        cleaned = "\n".join(lines[1:]) if len(lines) > 1 else cleaned
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3].strip()
+
+    # 提取 JSON：从第一个 { 到最后一个 }
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start:end + 1]
+
+    # 替换中文标点（AI 偶尔混用）
+    cleaned = cleaned.replace("\u201c", '"').replace("\u201d", '"')
+    cleaned = cleaned.replace("\u2018", "'").replace("\u2019", "'")
+
+    try:
+        data = json.loads(cleaned)
+        return {
+            "passed": data.get("passed", False),
+            "items": data.get("items", []),
+            "summary": data.get("summary", ""),
+        }
+    except json.JSONDecodeError:
+        return None
+
+
+def _call_llm_for_invoice_image(image_b64, media_type):
+    """识别发票图片中的开票信息。返回 (result_dict, error_msg)。"""
+    from openai import OpenAI
+
+    llm_configs = _get_llm_configs()
+    if not llm_configs:
+        return None, "未配置任何 AI 模型"
+
+    # 发票图片识别用视觉模型
+    invoice_vision_model = os.getenv("INVOICE_VISION_MODEL", "qwen3.7-plus")
+
+    last_error = None
+    for config_idx, model_cfg in enumerate(llm_configs):
+        if _is_model_disabled(config_idx):
+            continue
+
+        retries = model_cfg.get("max_retries", 1)
+        provider = model_cfg["provider"]
+        model_name = invoice_vision_model if provider == "ali_bailian" else model_cfg["model"]
+        client = OpenAI(
+            api_key=model_cfg["api_key"],
+            base_url=model_cfg["base_url"],
+            timeout=180
+        )
+
+        for attempt in range(retries):
+            try:
+                response = client.chat.completions.create(
+                    model=model_name,
+                    messages=[
+                        {"role": "system", "content": INVOICE_IMAGE_SYSTEM_PROMPT},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": INVOICE_IMAGE_RECOGNIZE_PROMPT},
+                            {"type": "image_url", "image_url": {
+                                "url": f"data:{media_type};base64,{image_b64}"
+                            }},
+                        ]},
+                    ],
+                    temperature=0.1,
+                    max_tokens=2048,
+                )
+                result_text = (response.choices[0].message.content or "").strip()
+                logger.info(f"发票图片识别成功 ({provider}/{model_name})，返回 {len(result_text)} 字符")
+
+                parsed = _parse_invoice_result(result_text)
+                if parsed:
+                    parsed["_provider"] = provider
+                    parsed["_model"] = model_name
+                    return parsed, None
+
+                logger.warning(f"发票图片 JSON 解析失败: {result_text[:200]}")
+                last_error = f"JSON 解析失败: {result_text[:100]}"
+
+            except Exception as e:
+                msg = str(e)
+                last_error = msg
+                if _is_quota_error(0, msg):
+                    logger.warning(f"⚠️ {provider} 配额不足/限流，切换备用模型")
+                    _disable_model(config_idx, "配额不足")
+                    break
+                if "429" in msg or "rate" in msg.lower():
+                    wait = 2 ** attempt
+                    logger.warning(f"⚠️ {provider} 限流，等待 {wait}s 后重试...")
+                    time.sleep(wait)
+                else:
+                    logger.error(f"❌ {provider}/{model_name} API 错误: {msg[:200]}")
+                    time.sleep(1)
+
+        _disable_model(config_idx, f"重试失败: {last_error[:100] if last_error else 'unknown'}")
+
+    logger.error(f"所有 AI 模型均不可用，最后错误: {last_error}")
+    return None, f"所有 AI 模型均不可用（最后错误: {last_error}）"
+
+
+def _parse_invoice_result(text):
+    """解析发票识别的 JSON 结果，兼容各种格式异常"""
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.split("\n")
+        cleaned = "\n".join(lines[1:]) if len(lines) > 1 else cleaned
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3].strip()
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        cleaned = cleaned[start:end + 1]
+
+    cleaned = cleaned.replace("\u201c", '"').replace("\u201d", '"')
+    cleaned = cleaned.replace("\u2018", "'").replace("\u2019", "'")
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        return None
 
 
 app = Flask(__name__)
@@ -317,6 +528,56 @@ def review_image():
                 pass
 
 
+@app.route("/recognize-invoice-image", methods=["POST"])
+def recognize_invoice_image():
+    """
+    AI 识别发票图片 — 从截图/照片中提取开票信息。
+    接收 base64 图片，调用视觉模型识别。
+
+    请求：POST JSON { "image": "base64字符串", "media_type": "image/png" }
+    返回：{ "order_no": "", "goods_name": "", ... }
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        image_b64 = (data.get("image") or "").strip()
+        media_type = (data.get("media_type") or "image/png").strip()
+
+        if not image_b64:
+            return jsonify({"error": "请提供图片 base64 数据"}), 400
+
+        # 去除 data:xxx;base64, 前缀
+        if "," in image_b64 and image_b64.startswith("data:"):
+            header, image_b64 = image_b64.split(",", 1)
+            if ";" in header:
+                media_type = header.split(";")[0].replace("data:", "")
+
+        logger.info(f"收到发票图片识别请求，图片格式: {media_type}")
+
+        result, error_msg = _call_llm_for_invoice_image(image_b64, media_type)
+
+        if result is None:
+            return jsonify({"error": error_msg or "识别失败"}), 500
+
+        # 补齐缺省字段
+        defaults = {
+            "order_no": "", "goods_name": "", "goods_num": 0,
+            "unit_price": "", "price": "", "in_company": "",
+            "invoice_no": "", "in_address": "", "in_mobile": "",
+            "in_bank": "", "in_account": "", "email": "",
+            "ship_price": "", "invoice_type": 2, "desc": "",
+            "goods_items": [],
+        }
+        for key, default in defaults.items():
+            result.setdefault(key, default)
+
+        logger.info(f"发票图片识别完成: model={result.get('_model')}")
+        return jsonify(result)
+
+    except Exception as e:
+        logger.error(f"发票图片识别异常: {e}", exc_info=True)
+        return jsonify({"error": f"识别失败: {str(e)}"}), 500
+
+
 @app.route("/health", methods=["GET"])
 def health():
     """健康检查 — 显示模型可用状态"""
@@ -446,6 +707,150 @@ def recognize_invoice():
     except Exception as e:
         logger.error(f"发票识别异常: {e}", exc_info=True)
         return jsonify({"error": f"识别失败: {str(e)}"}), 500
+
+
+@app.route("/review-passport", methods=["POST"])
+def review_passport():
+    """
+    AI 审核护照图片 — 使用阿里百炼 qwen3.7-plus。
+    支持两种上传方式：
+      1. 传 URL：POST form-data / JSON，字段名 url
+      2. 传文件：POST multipart/form-data，字段名 image
+
+    可选参数 prompt_type：
+      - tel     → 印尼 Telkomsel 提示词（passport_tel_prompts）
+      - 其他/缺省 → 意大利 Windtre 提示词（passport_prompts）
+
+    返回：{ "passed": true/false, "items": [...], "summary": "..." }
+    """
+    tmp_path = None
+    try:
+        image_url = None
+
+        # 情况 1：直接上传文件
+        if "image" in request.files:
+            file = request.files["image"]
+            if file.filename == "":
+                return jsonify({"error": "未选择文件"}), 400
+            ext = Path(file.filename).suffix.lower()
+            if ext not in ALLOWED_EXTENSIONS:
+                return jsonify({
+                    "error": f"不支持的图片格式: {ext}，支持: {', '.join(ALLOWED_EXTENSIONS)}"
+                }), 400
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
+            tmp_path = tmp.name
+            file.save(tmp_path)
+            image_url = tmp_path
+
+        # 情况 2：传 URL
+        if image_url is None:
+            data = request.get_json(silent=True) or {}
+            image_url = (data.get("url") or request.form.get("url") or "").strip()
+
+        if not image_url:
+            return jsonify({"error": "请提供图片 URL（字段名 url）或上传图片文件（字段名 image）"}), 400
+
+        # 按 prompt_type 选择提示词：tel → 印尼，其他 → 意大利
+        data = request.get_json(silent=True) or {}
+        prompt_type = (request.form.get("prompt_type") or data.get("prompt_type") or "").strip()
+        if prompt_type == "tel":
+            system_prompt, review_prompt, review_name = (
+                PASSPORT_TEL_SYSTEM_PROMPT, PASSPORT_TEL_REVIEW_PROMPT_TEMPLATE, "护照(印尼)"
+            )
+        else:
+            system_prompt, review_prompt, review_name = (
+                PASSPORT_SYSTEM_PROMPT, PASSPORT_REVIEW_PROMPT_TEMPLATE, "护照(意大利)"
+            )
+
+        logger.info(f"收到护照审核请求[{review_name}]，图片来源: {str(image_url)[:100]}...")
+
+        result, error_msg = _call_llm_for_review(
+            image_url,
+            system_prompt,
+            review_prompt,
+            review_name=review_name
+        )
+
+        if result is None:
+            return jsonify({"error": error_msg or "审核失败"}), 500
+
+        logger.info(f"护照审核[{review_name}]完成: passed={result.get('passed')}, model={result.get('_model')}")
+        return jsonify(result)
+
+    except Exception as e:
+        logger.error(f"护照审核异常: {e}", exc_info=True)
+        return jsonify({"error": f"审核失败: {str(e)}"}), 500
+
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+@app.route("/review-imei", methods=["POST"])
+def review_imei():
+    """
+    AI 审核 IMEI 照片 — 使用阿里百炼 qwen3.7-plus。
+    支持两种上传方式：
+      1. 传 URL：POST form-data / JSON，字段名 url
+      2. 传文件：POST multipart/form-data，字段名 image
+
+    返回：{ "passed": true/false, "items": [...], "summary": "..." }
+    """
+    tmp_path = None
+    try:
+        image_url = None
+
+        # 情况 1：直接上传文件
+        if "image" in request.files:
+            file = request.files["image"]
+            if file.filename == "":
+                return jsonify({"error": "未选择文件"}), 400
+            ext = Path(file.filename).suffix.lower()
+            if ext not in ALLOWED_EXTENSIONS:
+                return jsonify({
+                    "error": f"不支持的图片格式: {ext}，支持: {', '.join(ALLOWED_EXTENSIONS)}"
+                }), 400
+            tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
+            tmp_path = tmp.name
+            file.save(tmp_path)
+            image_url = tmp_path
+
+        # 情况 2：传 URL
+        if image_url is None:
+            data = request.get_json(silent=True) or {}
+            image_url = (data.get("url") or request.form.get("url") or "").strip()
+
+        if not image_url:
+            return jsonify({"error": "请提供图片 URL（字段名 url）或上传图片文件（字段名 image）"}), 400
+
+        logger.info(f"收到 IMEI 审核请求，图片来源: {str(image_url)[:100]}...")
+
+        result, error_msg = _call_llm_for_review(
+            image_url,
+            IMEI_SYSTEM_PROMPT,
+            IMEI_REVIEW_PROMPT_TEMPLATE,
+            review_name="IMEI"
+        )
+
+        if result is None:
+            return jsonify({"error": error_msg or "审核失败"}), 500
+
+        logger.info(f"IMEI 审核完成: passed={result.get('passed')}, model={result.get('_model')}")
+        return jsonify(result)
+
+    except Exception as e:
+        logger.error(f"IMEI 审核异常: {e}", exc_info=True)
+        return jsonify({"error": f"审核失败: {str(e)}"}), 500
+
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
 
 
 @app.route("/", methods=["GET"])

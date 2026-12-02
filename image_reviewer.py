@@ -183,12 +183,18 @@ def _resolve_image_source(source: Union[str, Path]) -> Path:
     import urllib.request
     import ssl
 
-    s = str(source)
+    # 去除首尾空白及可能混入的反引号/引号，避免 URL 被破坏导致 403
+    s = str(source).strip().strip("`'\"").strip()
     if s.startswith(("http://", "https://")):
         logger.info("正在下载图片: %s", s[:80])
         # 忽略 SSL 证书验证（兼容自签名证书等场景）
         ctx = ssl._create_unverified_context()
-        resp = urllib.request.urlopen(s, timeout=30, context=ctx)
+        # 添加浏览器 UA 头和 Referer，避免被 CDN（如腾讯云 COS）拦截
+        req = urllib.request.Request(s, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "Referer": "https://www.huoban.com/",
+        })
+        resp = urllib.request.urlopen(req, timeout=30, context=ctx)
         content_type = resp.headers.get("Content-Type", "")
 
         # 从 Content-Type 推断后缀
